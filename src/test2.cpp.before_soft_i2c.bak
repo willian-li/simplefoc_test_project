@@ -1,0 +1,101 @@
+#include <SimpleFOC.h>
+
+// Expose the timestamp of the SAME ADC sample used by Sensor::update().
+class CaptureSensor : public MagneticSensorAnalog {
+ public:
+  CaptureSensor() : MagneticSensorAnalog(PA0, 2, 1023) {}
+  uint32_t sampleTime() const { return (uint32_t)angle_prev_ts; }
+};
+CaptureSensor sensor;
+struct Sample {
+  uint32_t us;
+  int32_t turns;
+  float single_angle;
+  float total_angle;
+  float velocity;
+  uint16_t adc;
+};
+constexpr uint16_t CAPACITY = 1024;
+constexpr uint16_t POST_SAMPLES = 256;
+Sample samples[CAPACITY];
+uint16_t head = 0, count = 0, remaining = 0;
+bool armed = false, triggered = false, have_previous = false;
+float previous_angle = 0;
+uint32_t trigger_time = 0;
+char trigger_reason = 'A';
+
+void armCapture() {
+  head = count = remaining = 0;
+  triggered = have_previous = false;
+  sensor.init();
+  armed = true;
+  Serial.println(F("ARMED: turn slowly. Automatic angle-jump trigger; D=manual capture, R=rearm."));
+}
+
+void dumpCapture() {
+  armed = false;
+  Serial.print(F("BEGIN_CAPTURE,reason=")); Serial.print(trigger_reason);
+  Serial.print(F(",trigger_us=")); Serial.println(trigger_time);
+  Serial.println(F("relative_us,sample_us,adc,single_angle_rad,turns,total_angle_rad,raw_velocity_rad_s"));
+  uint16_t first = (head + CAPACITY - count) % CAPACITY;
+  for (uint16_t n = 0; n < count; ++n) {
+    const Sample &s = samples[(first + n) % CAPACITY];
+    Serial.print((int32_t)(s.us - trigger_time)); Serial.print(',');
+    Serial.print(s.us); Serial.print(',');
+    Serial.print(s.adc); Serial.print(',');
+    Serial.print(s.single_angle, 7); Serial.print(',');
+    Serial.print(s.turns); Serial.print(',');
+    Serial.print(s.total_angle, 7); Serial.print(',');
+    Serial.println(s.velocity, 5);
+  }
+  Serial.println(F("END_CAPTURE: sampling paused. Send R to rearm."));
+}
+
+void setup() {
+  digitalWrite(PB12, LOW);
+  pinMode(PB12, OUTPUT);
+  const uint32_t pins[] = {PA8, PB13, PA9, PB14, PA10, PB15};
+  for (uint32_t pin : pins) {
+    digitalWrite(pin, LOW);
+    pinMode(pin, OUTPUT);
+  }
+  analogReadResolution(10);
+  sensor.min_elapsed_time = 0.005f;
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println(F("Motor disabled. ADC 10-bit; range 2..1023. No motor calibration."));
+  armCapture();
+}
+
+void loop() {
+  bool manual_trigger = false;
+  while (Serial.available()) {
+    const char c = Serial.read();
+    if (c == 'R' || c == 'r') armCapture();
+    if (c == 'D' || c == 'd') manual_trigger = true;
+  }
+  if (!armed) return;
+
+  sensor.update();
+  const float angle = sensor.getAngle();
+  Sample &s = samples[head];
+  s.us = sensor.sampleTime();
+  s.adc = sensor.raw_count; // Do not take a second, unrelated ADC reading.
+  s.single_angle = sensor.getMechanicalAngle();
+  s.turns = sensor.getFullRotations();
+  s.total_angle = angle;
+  s.velocity = sensor.getVelocity();
+  head = (head + 1) % CAPACITY;
+  if (count < CAPACITY) ++count;
+
+  if (!triggered && (manual_trigger || (have_previous && fabsf(angle - previous_angle) > 0.3f))) {
+    triggered = true;
+    remaining = POST_SAMPLES;
+    trigger_time = s.us;
+    trigger_reason = manual_trigger ? 'D' : 'A';
+  } else if (triggered && --remaining == 0) {
+    dumpCapture();
+  }
+  previous_angle = angle;
+  have_previous = true;
+}

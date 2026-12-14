@@ -1,0 +1,131 @@
+#include <SimpleFOC.h>
+#include <AS5600SoftI2C.h>
+
+AS5600SoftI2C sensor;
+BLDCMotor motor(7);
+BLDCDriver6PWM driver(PA8, PB13, PA9, PB14, PA10, PB15, PB12);
+Commander command(Serial);
+
+
+LowsideCurrentSense current_sense = LowsideCurrentSense(0.0005f, 10.0f, _NC, PC0, PC1);
+
+bool driver_ready = false;
+bool motor_initialized_ok = false;
+bool fault_reported = false;
+
+// Called synchronously inside the failed sensor read, including alignment.
+void onSensorFault() {
+  digitalWrite(PB12, LOW);
+  motor.enabled = 0;
+  motor_initialized_ok = false;
+
+  if (driver_ready) driver.disable();
+}
+
+void doMotor(char* cmd) {
+  if (!motor_initialized_ok || sensor.faulted()) {
+    Serial.println(F("ERR: motor unavailable; use S for diagnosis; reboot after repair."));
+    return;
+  }
+  command.motor(&motor, cmd);
+}
+void onPID(char* cmd) { command.pid(&motor.PID_velocity, cmd); }
+void onLPF(char* cmd) { command.lpf(&motor.LPF_velocity, cmd); }
+void onStatus(char*) {
+  if (!sensor.faulted()) sensor.refreshMagnetStatus();
+  Serial.print(F("S raw=")); Serial.print(sensor.rawAngle());
+  Serial.print(F(" magnet=0x")); Serial.print(sensor.magnetStatus(), HEX);
+  Serial.print(F(" status=")); Serial.print((int)sensor.lastStatus());
+  Serial.print(F(" errors=")); Serial.print(sensor.errorCount());
+  Serial.print(F(" read_us=")); Serial.print(sensor.readTimeUs());
+  Serial.print(F(" fault=")); Serial.println(sensor.faulted() ? 1 : 0);
+}
+
+void setup() {
+  digitalWrite(PB12, LOW);
+  pinMode(PB12, OUTPUT);
+  const uint32_t pwm_pins[] = {PA8, PB13, PA9, PB14, PA10, PB15};
+  for (uint32_t pin : pwm_pins) {
+    digitalWrite(pin, LOW);
+    pinMode(pin, OUTPUT);
+  }
+  Serial.begin(115200);
+  delay(1000);
+  SimpleFOCDebug::enable(&Serial);
+  command.add('M', doMotor, "Motor");
+  command.add('V', onPID, "pid");
+  command.add('L', onLPF, "lpf");
+  command.add('S', onStatus, "AS5600 diagnostics");
+  command.decimal_places = 5;
+
+  sensor.min_elapsed_time = 0.005f;
+  if (!sensor.begin(onSensorFault)) {
+    Serial.println(F("AS5600 init failed. Output disabled; send S."));
+    return;
+  }
+
+  motor.linkSensor(&sensor);
+  driver.voltage_power_supply = 12;
+  driver.voltage_limit = 6;
+  if (!driver.init()) {
+    digitalWrite(PB12, LOW);
+    Serial.println(F("Driver init failed!"));
+    return;
+  }
+  driver_ready = true;
+  motor.linkDriver(&driver);
+    // IMPORTANT: Link driver to current sense for synchronization
+  current_sense.linkDriver(&driver);
+
+    // Current sense init
+  if(!current_sense.init()){
+    Serial.println("Current sense init failed!");
+    return;
+  }
+  motor.linkCurrentSense(&current_sense);
+
+  motor.voltage_limit = 2.0f;
+  motor.voltage_sensor_align = 3;
+  motor.torque_controller = TorqueControlType::voltage;
+  motor.controller = MotionControlType::torque;
+  motor.PID_velocity.P = 0.1f;
+  motor.PID_velocity.I = 0.0f;
+  motor.PID_velocity.D = 0.0f;
+  motor.LPF_velocity.Tf = 0.020f;
+  motor.useMonitoring(Serial);
+  motor.monitor_downsample = 0;
+
+  if (!motor.init()) {
+    onSensorFault();
+    Serial.println(F("Motor init failed!"));
+    return;
+  }
+  if (!motor.initFOC() || sensor.faulted()) {
+    onSensorFault();
+    Serial.println(F("FOC init failed. Output disabled; reboot after repair."));
+    return;
+  }
+  motor.target = 0;
+  motor_initialized_ok = true;
+
+  Serial.println(F("Motor ready. Torque mode. AS5600 software I2C: PA2=SCL PA3=SDA."));
+  Serial.println(F("M0/M1/M2: torque voltage. MC1 then M3: velocity. MC2 then M3.14: angle."));
+  Serial.println(F("ME0: disable; ME1: enable. VP/VI/VD: PID. LF: filter seconds. S: diagnostics."));
+  Serial.println(F("Defaults: P=0.1 I=0 D=0 Tf=0.02 voltage_limit=2V."));
+}
+
+void loop() {
+  if (motor_initialized_ok && !sensor.faulted()) {
+    motor.loopFOC(); // Updates the sensor even when ME0 has disabled the motor.
+    if (!sensor.faulted()) {
+      motor.move();
+      motor.monitor();
+    }
+  }
+ 
+  if (sensor.faulted() && !fault_reported) {
+    fault_reported = true;
+    Serial.println(F("ERR: AS5600 fault latched; output disabled. Send S. Repair and reboot."));
+  }
+  command.run();
+}

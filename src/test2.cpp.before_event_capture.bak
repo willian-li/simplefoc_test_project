@@ -1,0 +1,80 @@
+#include <SimpleFOC.h>
+
+// Use the same magnetic sensor and driver wiring as the tested open-loop setup.
+MagneticSensorAnalog sensor = MagneticSensorAnalog(PA0, 2, 1023);
+
+BLDCMotor motor = BLDCMotor(7);
+BLDCDriver6PWM driver = BLDCDriver6PWM(PA8, PB13, PA9, PB14, PA10, PB15, PB12);
+
+Commander command = Commander(Serial);
+void doMotor(char* cmd) { command.motor(&motor, cmd); }
+void onPID(char* cmd) { command.pid(&motor.PID_velocity, cmd); }
+void onLPF(char* cmd) { command.lpf(&motor.LPF_velocity, cmd); }
+
+void setup() {
+  Serial.begin(115200);
+  _delay(1000);
+  SimpleFOCDebug::enable(&Serial);
+
+  analogReadResolution(10);
+  sensor.min_elapsed_time = 0.005f; // Minimum velocity measurement interval: 5 ms.
+  sensor.init();
+  motor.linkSensor(&sensor);
+
+  driver.voltage_power_supply = 12;
+  driver.voltage_limit = 6;
+  if (!driver.init()) {
+    Serial.println("Driver init failed!");
+    return;
+  }
+  motor.linkDriver(&driver);
+
+  motor.voltage_limit = 2.0f;
+  motor.voltage_sensor_align = 3;
+  motor.torque_controller = TorqueControlType::voltage;
+  motor.controller = MotionControlType::torque;
+  motor.PID_velocity.P = 0.1f;
+  motor.PID_velocity.I = 0.0f;
+  motor.PID_velocity.D = 0.0f;
+  motor.LPF_velocity.Tf = 0.020f;
+  motor.useMonitoring(Serial);
+
+  if (!motor.init()) {
+    Serial.println("Motor init failed!");
+    return;
+  }
+  if (!motor.initFOC()) {
+    Serial.println("FOC init failed!");
+    return;
+  }
+
+  motor.target = 0; // Start with zero voltage target in torque mode.
+
+  command.add('M', doMotor, "Motor");
+  command.add('V', onPID, "pid");
+  command.add('L', onLPF, "lpf");
+  command.decimal_places = 5;
+
+   // tell the motor to use the monitoring
+  motor.useMonitoring(Serial);
+  motor.monitor_downsample = 0; // disable monitor at first - optional
+
+  Serial.println(F("Motor ready. Torque mode."));
+  Serial.println(F("Use M0/M1/M2 to test torque."));
+  Serial.println(F("Use MC1 then M6.28 for velocity, MC2 then M3.14 for angle."));
+  Serial.println(F("PID: VP/VI/VD to read, VP0.1/VI0/VD0 to write."));
+  Serial.println(F("LPF: LF to read, LF0.02 to set 20 ms."));
+  Serial.println(F("Velocity test: MC1 then M2. Stop: M0. Disable: ME0."));
+  Serial.println(F("Current velocity PID and LPF:"));
+  Serial.print(F("P: ")); Serial.println(motor.PID_velocity.P, 5);
+  Serial.print(F("I: ")); Serial.println(motor.PID_velocity.I, 5);
+  Serial.print(F("D: ")); Serial.println(motor.PID_velocity.D, 5);
+  Serial.print(F("Tf: ")); Serial.println(motor.LPF_velocity.Tf, 5);
+}
+
+void loop() {
+  motor.loopFOC();
+  motor.move();
+  motor.monitor();
+  command.run();
+}

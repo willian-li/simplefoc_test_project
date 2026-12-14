@@ -1,0 +1,63 @@
+#include <SimpleFOC.h>
+
+// Use the same magnetic sensor and driver wiring as the tested open-loop setup.
+MagneticSensorAnalog sensor = MagneticSensorAnalog(PA0, 14, 1020);
+
+BLDCMotor motor = BLDCMotor(7);
+BLDCDriver6PWM driver = BLDCDriver6PWM(PA8, PB13, PA9, PB14, PA10, PB15, PB12);
+
+Commander command = Commander(Serial);
+void doMotor(char* cmd) { command.motor(&motor, cmd); }
+
+void setup() {
+  Serial.begin(115200);
+  _delay(1000);
+  SimpleFOCDebug::enable(&Serial);
+
+  analogReadResolution(10);
+  sensor.min_elapsed_time = 0.005f; // Minimum velocity measurement interval: 5 ms.
+  sensor.init();
+  motor.linkSensor(&sensor);
+
+  driver.voltage_power_supply = 12;
+  driver.voltage_limit = 6;
+  if (!driver.init()) {
+    Serial.println("Driver init failed!");
+    return;
+  }
+  motor.linkDriver(&driver);
+
+  motor.voltage_limit = 2.0f;
+  motor.voltage_sensor_align = 3;
+  motor.torque_controller = TorqueControlType::voltage;
+  motor.controller = MotionControlType::torque;
+  motor.PID_velocity.P = 0.1f;
+  motor.PID_velocity.I = 0.0f;
+  motor.PID_velocity.D = 0.0f;
+  motor.LPF_velocity.Tf = 0.020f;
+  motor.useMonitoring(Serial);
+
+  if (!motor.init()) {
+    Serial.println("Motor init failed!");
+    return;
+  }
+  if (!motor.initFOC()) {
+    Serial.println("FOC init failed!");
+    return;
+  }
+
+  motor.target = 0; // Start with zero voltage target in torque mode.
+
+  command.add('M', doMotor, "Motor");
+
+  Serial.println(F("Motor ready. Torque mode."));
+  Serial.println(F("Use M0/M1/M2 to test torque."));
+  Serial.println(F("Use MC1 then M6.28 for velocity, MC2 then M3.14 for angle."));
+  Serial.println(F("angle_rad\tvelocity_raw_rad_s\tvelocity_filtered_rad_s"));
+}
+
+void loop() {
+  motor.loopFOC();
+  motor.move();
+  command.run();
+}
